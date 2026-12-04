@@ -8,7 +8,7 @@ from functools import lru_cache
 import threading
 import time
 import logging
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote, unquote_plus
 
 # Import databricks conditionally (only if needed)
 try:
@@ -24,6 +24,53 @@ except ImportError:
 from omcp.sql_validator import SQLValidator
 
 logger = logging.getLogger(__name__)
+
+
+def redact_connection_string(connection_string: str) -> str:
+    """Return connection_string with any embedded password masked for safe logging."""
+    parsed = urlparse(connection_string)
+    if parsed.password is None:
+        return connection_string
+    user = parsed.username or ""
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    netloc = f"{user}:***@{host}{port}"
+    return parsed._replace(netloc=netloc).geturl()
+
+
+def build_concept_lookup_query(
+    schema: str,
+    domain_id: str,
+    vocabulary_id: str,
+    term: str,
+    limit: int,
+    dialect: str = "postgres",
+) -> str:
+    """Build a dialect-appropriate concept lookup SELECT query (handles T-SQL TOP/LEN)."""
+    safe_term = term.replace("'", "''")
+    n = max(1, int(limit))
+    if dialect == "tsql":
+        return f"""
+        SELECT TOP {n} concept_id, concept_name, concept_code, vocabulary_id, domain_id
+        FROM {schema}.concept
+        WHERE LOWER(concept_name) LIKE LOWER('%{safe_term}%')
+          AND domain_id = '{domain_id}'
+          AND vocabulary_id = '{vocabulary_id}'
+          AND standard_concept = 'S'
+          AND invalid_reason IS NULL
+        ORDER BY LEN(concept_name), concept_name
+        """
+    return f"""
+    SELECT concept_id, concept_name, concept_code, vocabulary_id, domain_id
+    FROM {schema}.concept
+    WHERE LOWER(concept_name) LIKE LOWER('%{safe_term}%')
+      AND domain_id = '{domain_id}'
+      AND vocabulary_id = '{vocabulary_id}'
+      AND standard_concept = 'S'
+      AND invalid_reason IS NULL
+    ORDER BY LENGTH(concept_name), concept_name
+    LIMIT {n}
+    """
 
 
 class OmopDatabase:
@@ -61,7 +108,7 @@ class OmopDatabase:
             "duckdb",
             "postgres",
             "databricks",
-            # 'mssql',
+            "mssql",
             # 'mysql',
             # 'sqlite',
             # 'clickhouse',
@@ -130,12 +177,12 @@ class OmopDatabase:
         )
 
         # Try initial connection
-        logger.info(f"Initializing connection to: {connection_string}")
+        logger.info(f"Initializing connection to: {redact_connection_string(connection_string)}")
         try:
             # Check if the connection string starts with a supported prefix
             if not connection_string.startswith(tuple(self.supported_databases)):
                 raise ValueError(
-                    f"Unsupported database type in connection string: {connection_string}. Supported types are: {', '.join(self.supported_databases)}"
+                    f"Unsupported database type in connection string: {redact_connection_string(connection_string)}. Supported types are: {', '.join(self.supported_databases)}"
                 )
             self._ensure_connected()
             # Set backwards compatible conn attribute
@@ -151,7 +198,7 @@ class OmopDatabase:
             connection_string: Database connection string
 
         Returns:
-            SQL dialect name (e.g., 'databricks', 'postgres', 'duckdb')
+            SQL dialect name (e.g., 'databricks', 'postgres', 'duckdb', 'tsql')
         """
         if connection_string.startswith("databricks://"):
             return "databricks"
@@ -159,10 +206,12 @@ class OmopDatabase:
             return "postgres"
         elif connection_string.startswith("duckdb://"):
             return "duckdb"
+        elif connection_string.startswith("mssql://"):
+            return "tsql"
         else:
             # Default to postgres for unknown dialects
             logger.warning(
-                f"Unknown dialect for connection string: {connection_string}, defaulting to postgres"
+                f"Unknown dialect for connection string: {redact_connection_string(connection_string)}, defaulting to postgres"
             )
             return "postgres"
 
@@ -181,8 +230,8 @@ class OmopDatabase:
             return False
 
         try:
-            # Try a simple query
-            self._conn.sql("SELECT 1").limit(1).execute()
+            # Try a simple query (named column required by SQL Server subqueries)
+            self._conn.sql("SELECT 1 AS ok").limit(1).execute()
             return True
         except Exception as e:
             logger.warning(f"Connection health check failed: {e}")
@@ -270,11 +319,25 @@ class OmopDatabase:
                         self._conn = ibis.databricks.from_connection(raw_conn)
                     finally:
                         DatabricksBackend._post_connect = original_post_connect
+                elif self.connection_string.startswith("mssql://"):
+                    parsed = urlparse(self.connection_string)
+                    params = parse_qs(parsed.query)
+                    driver = params.pop("driver", ["ODBC Driver 18 for SQL Server"])[0]
+                    extra = {k: v[0] for k, v in params.items() if v}
+                    self._conn = ibis.mssql.connect(
+                        host=parsed.hostname or "localhost",
+                        port=parsed.port or 1433,
+                        user=unquote(parsed.username) if parsed.username is not None else None,
+                        password=unquote_plus(parsed.password) if parsed.password is not None else None,
+                        database=parsed.path.lstrip("/") or None,
+                        driver=driver,
+                        **extra,
+                    )
                 else:
                     self._conn = ibis.connect(self.connection_string)
 
-                # Test the connection
-                self._conn.sql("SELECT 1").limit(1).execute()
+                # Test the connection (named column required by SQL Server subqueries)
+                self._conn.sql("SELECT 1 AS ok").limit(1).execute()
 
                 logger.info("Database connection established successfully")
                 self._last_connect_time = time.time()
@@ -309,7 +372,6 @@ class OmopDatabase:
                 if not self.allow_source_value_columns:
                     query += " and lower(column_name) not like '%_source_value%'"
 
-                query += ";"  # Add the semicolon to terminate the SQL query
                 df = self._conn.sql(query).execute()
                 return df.to_csv(index=False)
 
@@ -368,9 +430,12 @@ class OmopDatabase:
             # Ensure connected
             self._ensure_connected()
 
+            # Strip trailing semicolons so Ibis's subquery wrapper is valid in T-SQL.
+            exec_query = query.strip().rstrip(";")
+
             # Execute the validated query, as written, in the database's dialect
             with self._conn_lock:
-                result = self._conn.sql(query).limit(self.row_limit)
+                result = self._conn.sql(exec_query).limit(self.row_limit)
                 df = result.execute()
                 # Convert dataframe to csv
                 return df.to_csv(index=False)
@@ -386,7 +451,7 @@ class OmopDatabase:
             try:
                 self._ensure_connected()
                 with self._conn_lock:
-                    result = self._conn.sql(query).limit(self.row_limit)
+                    result = self._conn.sql(exec_query).limit(self.row_limit)
                     df = result.execute()
                     return df.to_csv(index=False)
             except Exception as retry_error:

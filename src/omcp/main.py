@@ -241,7 +241,7 @@ def capture_context(tool_name=None):
 
 # Import with fallback strategy
 try:
-    from omcp.db import OmopDatabase
+    from omcp.db import OmopDatabase, build_concept_lookup_query
 
     logger.info("Using enhanced OmopDatabase with robust connection handling")
 except ImportError:
@@ -307,9 +307,22 @@ elif db_type == "databricks":
         f"&schema={quote_plus(db_schema)}"
     )
     logger.info(f"Using Databricks with catalog={db_catalog}, schema={db_schema}")
+elif db_type == "mssql":
+    db_user = quote_plus(os.environ.get("DB_USERNAME", ""))
+    db_password = quote_plus(os.environ.get("DB_PASSWORD", ""))
+    db_host = os.environ.get("DB_HOST", "")
+    db_port = os.environ.get("DB_PORT", "1433")
+    db_database = os.environ.get("DB_DATABASE", "")
+    db_driver = quote_plus(os.environ.get("DB_DRIVER", "ODBC Driver 18 for SQL Server"))
+    db_encrypt = quote_plus(os.environ.get("DB_ENCRYPT", "yes"))
+    db_trust_cert = quote_plus(os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "no"))
+    connection_string = (
+        f"mssql://{db_user}:{db_password}@{db_host}:{db_port}/{db_database}"
+        f"?driver={db_driver}&Encrypt={db_encrypt}&TrustServerCertificate={db_trust_cert}"
+    )
 else:
     raise ValueError(
-        "Unsupported DB_TYPE. Must be 'duckdb', 'postgres', or 'databricks'."
+        "Unsupported DB_TYPE. Must be 'duckdb', 'postgres', 'databricks', or 'mssql'."
     )
 
 logger.info(f"Initializing OMCP server with {db_type} database...")
@@ -514,19 +527,9 @@ def lookup_drug(term: str, limit: int = 10) -> mcp.types.CallToolResult:
         CSV formatted results with: concept_id, concept_name, concept_code, vocabulary_id, domain_id
     """
     try:
-        schema = db.cdm_schema
-        # Filter to RxNorm vocabulary only - excludes RxNorm Extension and other non-standard vocabularies
-        query = f"""
-        SELECT concept_id, concept_name, concept_code, vocabulary_id, domain_id
-        FROM {schema}.concept
-        WHERE LOWER(concept_name) LIKE LOWER('%{term}%')
-          AND domain_id = 'Drug'
-          AND vocabulary_id = 'RxNorm'
-          AND standard_concept = 'S'
-          AND invalid_reason IS NULL
-        ORDER BY LENGTH(concept_name), concept_name
-        LIMIT {limit}
-        """
+        query = build_concept_lookup_query(
+            db.cdm_schema, "Drug", "RxNorm", term, limit, dialect=db.target_dialect
+        )
         logger.info(f"Looking up drug: {term}")
         result = db.read_query(query)
         logger.info(f"Drug lookup completed for: {term}")
@@ -565,19 +568,9 @@ def lookup_condition(term: str, limit: int = 10) -> mcp.types.CallToolResult:
         CSV formatted results with: concept_id, concept_name, concept_code, vocabulary_id, domain_id
     """
     try:
-        schema = db.cdm_schema
-        # Filter to SNOMED vocabulary only - standard vocabulary for conditions
-        query = f"""
-        SELECT concept_id, concept_name, concept_code, vocabulary_id, domain_id
-        FROM {schema}.concept
-        WHERE LOWER(concept_name) LIKE LOWER('%{term}%')
-          AND domain_id = 'Condition'
-          AND vocabulary_id = 'SNOMED'
-          AND standard_concept = 'S'
-          AND invalid_reason IS NULL
-        ORDER BY LENGTH(concept_name), concept_name
-        LIMIT {limit}
-        """
+        query = build_concept_lookup_query(
+            db.cdm_schema, "Condition", "SNOMED", term, limit, dialect=db.target_dialect
+        )
         logger.info(f"Looking up condition: {term}")
         result = db.read_query(query)
         logger.info(f"Condition lookup completed for: {term}")

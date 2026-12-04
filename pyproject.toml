@@ -38,6 +38,10 @@ databricks = [
     "ibis-framework[databricks]>=10.5.0",
     "databricks-sql-connector>=3.0.0",
 ]
+mssql = [
+    "ibis-framework[mssql]>=10.5.0",
+    "pyodbc>=5.1",
+]
 
 [build-system]
 requires = ["hatchling"]
