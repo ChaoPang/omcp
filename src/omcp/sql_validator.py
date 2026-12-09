@@ -47,6 +47,21 @@ OMOP_TABLES = [
     "vocabulary",
 ]
 
+# Aggregate-only OHDSI tool output, queryable alongside the CDM tables. Achilles
+# stores counts and distributions keyed by analysis_id and stratum, with no
+# person_id, so a row here cannot identify a patient.
+#
+# Listed table by table rather than by schema on purpose: `results.cohort` must
+# stay out, because its subject_id column is a person_id and allowing it would
+# create an unscoped patient-level read path.
+RESULTS_TABLES = [
+    "achilles_results",
+    "achilles_results_dist",
+]
+
+# Every table a query is permitted to reference.
+ALLOWED_TABLES = OMOP_TABLES + RESULTS_TABLES
+
 
 class SQLValidator:
     def __init__(
@@ -116,7 +131,7 @@ class SQLValidator:
         not_omop_tables = [
             table.name.lower()
             for table in tables
-            if table.name.lower() not in OMOP_TABLES
+            if table.name.lower() not in ALLOWED_TABLES
         ]
 
         if not_omop_tables:

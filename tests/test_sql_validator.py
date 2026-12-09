@@ -160,3 +160,28 @@ class TestSQLValidator:
 
         errors = validator.validate_sql(sql)
         assert len(errors) == 0, f"Expected no errors, got: {errors}"
+
+    def test_achilles_results_allowed(self, validator):
+        """Achilles count output is aggregate-only, so it is queryable."""
+        sql = (
+            "SELECT analysis_id, stratum_1, count_value "
+            "FROM results.achilles_results WHERE analysis_id = 2"
+        )
+        errors = validator.validate_sql(sql)
+        assert len(errors) == 0, f"Expected no errors, got: {errors}"
+
+    def test_achilles_results_dist_allowed(self, validator):
+        """The distribution table carries the percentile columns, also aggregate."""
+        sql = (
+            "SELECT analysis_id, count_value, median_value, p90_value "
+            "FROM results.achilles_results_dist WHERE analysis_id = 103"
+        )
+        errors = validator.validate_sql(sql)
+        assert len(errors) == 0, f"Expected no errors, got: {errors}"
+
+    def test_results_cohort_still_rejected(self, validator):
+        """results.cohort.subject_id is a person_id, so the table stays blocked."""
+        sql = "SELECT cohort_definition_id, subject_id FROM results.cohort"
+        errors = validator.validate_sql(sql)
+        assert len(errors) == 1
+        assert isinstance(errors[0], ex.TableNotFoundError)
